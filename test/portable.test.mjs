@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { openMemoryDb } from '../lib/db.js';
 import { appendArchiveMsg } from '../lib/archive.js';
 import { migrateFromV06, exportBundle, importBundle } from '../lib/portable.js';
-import { forgetMemory } from '../lib/repo.js';
+import { forgetMemory, upsertMemory } from '../lib/repo.js';
 import { buildAccessContext } from '../lib/privacy.js';
 import { queryMemories } from '../lib/recall.js';
 
@@ -89,6 +89,26 @@ try {
   forgetMemory(db2, oneId);
   const imp3 = importBundle(db2, bundleDir, { dryRun: false });
   assert.equal(imp3.skippedTombstone, 1);
+
+  // redacted 导出脱敏（不含 evolving 日记模型、不漏 tombstone origin_key）与版本升级合并
+  db.prepare("INSERT INTO self_model(id, layer, kind, statement, status, created_at, updated_at, version) VALUES ('s-evo', 'evolving', 'growth', '私密日记摘要', 'active', 1, 1, 1)").run();
+  const redDir = path.join(root, 'redacted');
+  exportBundle(db, redDir, { redacted: true });
+  const redNdjson = fs.readFileSync(path.join(redDir, 'canonical.ndjson'), 'utf8');
+  assert.ok(!redNdjson.includes('私密日记摘要'));
+  assert.ok(!redNdjson.includes('group:123'));
+
+  // 同内容删除不影响其他会话创建（作用域墓碑）
+  const privCtx = buildAccessContext({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } });
+  const gItem = db2.prepare("SELECT id, content FROM memory_item WHERE status = 'active' AND domain = 'group' LIMIT 1").get();
+  assert.ok(gItem);
+  forgetMemory(db2, gItem.id);
+  const sameInPriv = upsertMemory(db2, {
+    kind: 'fact', domain: 'private', originKey: 'private:10001', content: gItem.content,
+    isMasterSender: true, status: 'active',
+  }, { allowWithoutEvidence: true });
+  assert.equal(sameInPriv.suppressed, undefined);
+  assert.ok(privCtx);
 
   console.log('  ✓ v0.6 collision-free migration, private impression isolation, edge normalization & full export/import passed');
 } finally {

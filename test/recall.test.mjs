@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openMemoryDb } from '../lib/db.js';
-import { appendArchiveMsg, searchArchiveMsgs } from '../lib/archive.js';
+import { appendArchiveMsg, searchArchiveMsgs, bumpEdge, touchEntity } from '../lib/archive.js';
 import { upsertMemory } from '../lib/repo.js';
 import { buildAccessContext } from '../lib/privacy.js';
 import { queryMemories, expandMemory, assembleRecallContext } from '../lib/recall.js';
@@ -92,6 +92,52 @@ try {
 
   const ctxBlock = assembleRecallContext(db2, ownerCtx, { query: '你还记得我生日吗', budgetChars: 4000 });
   assert.ok(ctxBlock.text.includes('系统给你的记忆') && ctxBlock.text.includes('三月二日'));
+
+  // 7. R1 零命中不再通过 requester 图兜底返回无关印象
+  bumpEdge(db2, 'person:1', 'person:9', 'co_occur', 5);
+  touchEntity(db2, { id: 'person:9', kind: 'person', ref: '9', name: '老张', now: Date.now() });
+  db2.prepare('UPDATE entity SET aliases = ? WHERE id = ?').run(JSON.stringify(['张哥']), 'person:9');
+  upsertMemory(db2, {
+    kind: 'impression', domain: 'group', originKey: 'group:10', subjectKey: 'person:9', subjectId: '9',
+    content: '爱喝龙井茶', publicShared: true, status: 'active',
+  }, { allowWithoutEvidence: true });
+  const zeroHit = queryMemories(db2, ownerCtx, { q: '小洄', limit: 10 });
+  assert.equal(zeroHit.items.length, 0);
+
+  // 8. 实体别名匹配（搜外号可命中印象）
+  const aliasHit = queryMemories(db2, ownerCtx, { q: '张哥', limit: 10 });
+  assert.ok(aliasHit.items.some((x) => x.text.includes('爱喝龙井茶')));
+
+  // 9. originKey 下推过滤不被其他群话题挤占 LIMIT 300
+  for (let i = 0; i < 15; i += 1) {
+    upsertMemory(db2, {
+      kind: 'topic', domain: 'group', originKey: 'group:999', content: `测试其他群话题编号${i}`, status: 'active',
+    }, { allowWithoutEvidence: true });
+  }
+  upsertMemory(db2, {
+    kind: 'topic', domain: 'group', originKey: 'group:10', content: '十号群专属话题', status: 'active',
+  }, { allowWithoutEvidence: true });
+  const scopedTopics = queryMemories(db2, ownerCtx, { category: 'topic', originKey: 'group:10', limit: 5 });
+  assert.equal(scopedTopics.items.length, 1);
+  assert.ok(scopedTopics.items[0].text.includes('十号群专属话题'));
+
+  // 10. 2-gram 全文搜索覆盖 500 字之后的文本
+  const longText = `${'甲乙丙丁'.repeat(160)}最后出现小洄两个字`;
+  appendArchiveMsg(db2, { chatKey: 'private:1', uid: '1', text: longText });
+  const longHits = searchArchiveMsgs(db2, { query: '小洄', scope: ownerCtx, limit: 5 });
+  assert.equal(longHits.length, 1);
+
+  // 11. 单字查询过滤且下划线不作 LIKE 通配符
+  const singleHit = queryMemories(db2, ownerCtx, { q: '茶', limit: 10 });
+  assert.equal(singleHit.items.length, 1);
+  assert.ok(singleHit.items[0].text.includes('龙井茶'));
+  assert.equal(queryMemories(db2, ownerCtx, { q: '龙', limit: 10 }).items.length, 1);
+  assert.equal(queryMemories(db2, ownerCtx, { q: '不存在字', limit: 10 }).items.length, 0);
+  appendArchiveMsg(db2, { chatKey: 'private:1', uid: '1', text: 'apiXkey token' });
+  appendArchiveMsg(db2, { chatKey: 'private:1', uid: '1', text: 'api_key token' });
+  const escHits = searchArchiveMsgs(db2, { query: 'api_key', scope: ownerCtx, limit: 5 });
+  assert.equal(escHits.length, 1);
+  assert.ok(escHits[0].text_short.includes('api_key'));
 
   console.log('  ✓ Chinese natural-sentence recall, SQL scope filter, batch audit & cold-start checks passed');
 } finally {

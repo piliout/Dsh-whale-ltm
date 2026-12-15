@@ -52,21 +52,29 @@ const grpAnchor = {
 };
 assert.equal(canMutateMemory(grpA_member, grpAnchor).ok, false);
 
-// 6. 硬禁标签与自动定级只能收紧不能放松
+// 6. 硬禁标签与自动定级只能收紧不能放松（用量 token 描述不得误判为 credential）
 const tags = detectSecretTags('我的银行卡密码是 123456');
 assert.ok(tags.includes('credential') && tags.includes('finance'));
+assert.ok(!detectSecretTags('实测 33.5 token/s').includes('credential'));
+assert.ok(!detectSecretTags('再写50w token').includes('credential'));
+assert.ok(detectSecretTags('api_token: abc123456').includes('credential'));
+assert.ok(detectSecretTags('eyJhbGciOiJIUzI1NiJ9').includes('credential'));
+assert.ok(detectSecretTags('sk-1234567890abcdef').includes('credential'));
+assert.ok(detectSecretTags('密码是 123456').includes('credential'));
 const cls = classifyWriteDefaults({ domain: 'group', originKey: 'group:9001', text: '我确诊抑郁症了', modelConf: 0 });
 assert.equal(cls.confidentiality, 3);
 assert.ok(cls.secretTags.includes('health'));
 
 // 7. 跨群 L1 脱敏与残差检测 + SQL 预过滤
-assert.equal(redactText('张三手机号 13800138000', { aliases: ['张三'] }), '某位朋友手机号 [手机号]');
+assert.equal(redactText('张三丰手机号 tel13800138000 Alice', { aliases: ['张三', '张三丰', 'alice'] }), '某位朋友手机号 tel[手机号] 某位朋友');
 assert.equal(redactText('这是一段非常长的没有任何脱敏变化且超过十六个字的原文内容', { aliases: [] }), null);
 const sqlF = candidateSqlFilter(grpB, { now });
 assert.ok(sqlF.where.includes('entrusted = 0') && sqlF.where.includes('valid_to'));
 
-// 8. fail-closed
+// 8. fail-closed & owner_qq person:<owner> 写保护
 assert.equal(decide(null, l2).effect, 'deny');
 assert.equal(decide(grpA_owner, { ...l2, status: 'deleted' }).effect, 'deny');
+assert.equal(candidateSqlFilter(null).where, '0 = 1');
+assert.equal(canMutateMemory(grpA_member, { ...grpAnchor, anchor: 0, subject_key: 'person:10001' }, { ownerQq: '10001' }).ok, false);
 
 console.log('  ✓ privacy policy matrix, mutation guard, TTL & fail-closed checks passed');

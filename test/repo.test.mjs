@@ -70,6 +70,18 @@ try {
   assert.equal(db.prepare('SELECT entrusted FROM memory_item WHERE id = ?').get(corrOwner.newId).entrusted, 0);
   assert.equal(queryMemories(db, ownerCtx, { q: '搬到了长沙' }).items.length, 1);
 
+  // 4.5 群公开印象纠正保留 L0 与 subject_id；被拦截时事务回滚保留旧条目
+  const pubImp = upsertMemory(db, {
+    kind: 'impression', domain: 'group', originKey: 'group:100', subjectKey: 'person:2', subjectId: '2',
+    content: '爱吃重庆火锅', publicShared: true, status: 'active',
+  }, { allowWithoutEvidence: true });
+  const corrImp = correctMemory(db, pubImp.id, { content: '改吃清汤火锅' });
+  const corrImpRow = db.prepare('SELECT confidentiality, subject_id FROM memory_item WHERE id = ?').get(corrImp.newId);
+  assert.equal(corrImpRow.confidentiality, 0);
+  assert.equal(corrImpRow.subject_id, '2');
+  assert.throws(() => correctMemory(db, corrImp.newId, { content: '未成年隐私电话123' }), /MINOR_BLOCK/);
+  assert.equal(db.prepare('SELECT status FROM memory_item WHERE id = ?').get(corrImp.newId).status, 'active');
+
   // 5. 过期条目再次被提及时自动重新激活
   const mTopic = appendArchiveMsg(db, { chatKey: 'group:100', uid: '2', text: '下周聚餐' });
   const rTopic = upsertMemory(db, {
@@ -115,6 +127,22 @@ try {
   }
   assert.ok(enforceKindCap(db, 'fact', 2) >= 3);
   assert.equal(db.prepare('SELECT status FROM memory_item WHERE id = ?').get(det.memoryId).status, 'active');
+
+  for (let i = 0; i < 4; i += 1) {
+    upsertMemory(db, {
+      kind: 'topic', domain: 'group', originKey: 'group:cap-a', subjectKey: 'shared',
+      content: `A群话题${i}`, status: 'active', importance: 1,
+    }, { allowWithoutEvidence: true });
+  }
+  upsertMemory(db, {
+    kind: 'topic', domain: 'private', originKey: 'private:cap-b', subjectKey: 'owner',
+    content: 'B私聊保留话题', isMasterSender: true, status: 'active', importance: 1,
+  }, { allowWithoutEvidence: true });
+  assert.equal(enforceKindCap(db, 'topic', 2, { originKey: 'group:cap-a' }), 2);
+  assert.equal(
+    db.prepare("SELECT status FROM memory_item WHERE origin_key = 'private:cap-b' AND kind = 'topic'").get().status,
+    'active',
+  );
 
   assert.equal(upsertSelfModel(db, { layer: 'invariant', kind: 'value', statement: '篡改', isOwnerCmd: false }).rejected, true);
   assert.equal(upsertSelfModel(db, { layer: 'invariant', kind: 'value', statement: '诚实温柔', isOwnerCmd: true }).status, 'active');
