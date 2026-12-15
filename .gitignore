@@ -1,0 +1,19 @@
+# 运行时敏感数据（严禁提交）
+memory.db
+memory.db-shm
+memory.db-wal
+instance.lock*
+overflow/
+backups/
+exports/
+memory-graph.html
+*.tmp*
+
+# 旧版数据（防误拷进仓库）
+whale-memory.json
+archive.db*
+
+# 依赖与系统文件
+node_modules/
+.DS_Store
+Thumbs.db

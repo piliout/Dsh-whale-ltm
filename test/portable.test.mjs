@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { openMemoryDb } from '../lib/db.js';
+import { appendArchiveMsg } from '../lib/archive.js';
+import { migrateFromV06, exportBundle, importBundle } from '../lib/portable.js';
+import { forgetMemory } from '../lib/repo.js';
+import { buildAccessContext } from '../lib/privacy.js';
+import { queryMemories } from '../lib/recall.js';
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ltm-port-'));
+let db = null;
+let db2 = null;
+
+try {
+  // 构造模拟 v0.6 旧目录（含多条消息、qq: 前缀边、source='private' 私密印象）
+  const v06Dir = path.join(root, 'v06');
+  fs.mkdirSync(v06Dir, { recursive: true });
+  const oldDb = new DatabaseSync(path.join(v06Dir, 'archive.db'));
+  oldDb.exec(`
+    CREATE TABLE msg (id INTEGER PRIMARY KEY, key TEXT, t INTEGER, self INTEGER, sender TEXT, text TEXT, salience INTEGER, pinned INTEGER, mood_tier TEXT, uid TEXT);
+    INSERT INTO msg VALUES (1, 'group:123', 1700000000000, 0, '阿杰', '晚上吃火锅', 2, 1, NULL, '22222');
+    INSERT INTO msg VALUES (2, 'private:10001', 1700000005000, 0, '主人', '今天聊了心事', 3, 0, NULL, '10001');
+    CREATE TABLE mem_edge (src TEXT, dst TEXT, kind TEXT, weight REAL, updated_at INTEGER);
+    INSERT INTO mem_edge VALUES ('qq:22222', 'qq:33333', 'co_occur', 3.0, 1700000000000);
+  `);
+  oldDb.close();
+  fs.writeFileSync(path.join(v06Dir, 'whale-memory.json'), JSON.stringify({
+    impressions: {
+      'qq:22222': { uid: '22222', name: '阿杰', traits: ['爱吃火锅'], source: 'group', coreFlag: true },
+      'qq:33333': { uid: '33333', name: '小李', traits: ['最近失恋了'], source: 'private' },
+    },
+    lessons: [{ text: '群里吵架不站队', scope: 'public' }],
+    diary: { '2026-12-14': { key: 'private:10001', text: '今天很开心' } },
+  }), 'utf8');
+
+  ({ db } = openMemoryDb(path.join(root, 'v2a')));
+  // 先写入一条新消息占据 id=1，验证迁移不会因主键冲突吞掉旧消息
+  appendArchiveMsg(db, { chatKey: 'group:999', uid: '888', text: '新库预先存在的消息' });
+
+  const rep = migrateFromV06(db, v06Dir, { ownerQq: '10001' });
+  assert.equal(rep.archiveMsgs, 2);
+  assert.equal(rep.edges, 1);
+  assert.equal(rep.impressions, 2);
+  assert.equal(rep.lessons, 1);
+  assert.equal(rep.diaries, 1);
+
+  // 验证边前缀已从 qq: 规范化为 person:
+  const edge = db.prepare('SELECT src, dst FROM memory_edge LIMIT 1').get();
+  assert.equal(edge.src, 'person:22222');
+  assert.equal(edge.dst, 'person:33333');
+
+  // 验证 source='private' 的旧印象不会在群聊泄漏，但主人私聊可见
+  const grpCtx = buildAccessContext({ chatKey: 'group:123', sender: { qq: '22222', isMaster: false } });
+  const ownerCtx = buildAccessContext({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } });
+  assert.equal(queryMemories(db, grpCtx, { q: '最近失恋' }).items.length, 0);
+  assert.equal(queryMemories(db, ownerCtx, { q: '最近失恋' }).items.length, 1);
+
+  // 完整导出并导入到全新库（含原文、日记、边、记忆）
+  const bundleDir = path.join(root, 'bundle');
+  const manifest = exportBundle(db, bundleDir);
+  assert.ok(manifest.canonical_sha256);
+  assert.equal(manifest.counts.archive_msg, 3);
+  assert.equal(manifest.counts.diary, 1);
+
+  ({ db: db2 } = openMemoryDb(path.join(root, 'v2b')));
+  const dry = importBundle(db2, bundleDir, { dryRun: true });
+  assert.equal(dry.added, 3);
+  assert.equal(db2.prepare('SELECT COUNT(*) AS c FROM memory_item').get().c, 0);
+
+  const imp1 = importBundle(db2, bundleDir, { dryRun: false });
+  assert.equal(imp1.added, 3);
+  assert.equal(imp1.archiveMsgs, 3);
+  assert.equal(imp1.diaries, 1);
+
+  // 幂等二次导入
+  const imp2 = importBundle(db2, bundleDir, { dryRun: false });
+  assert.equal(imp2.added, 0);
+  assert.equal(imp2.skipped, 3);
+
+  // 本地删除后重导旧包 -> 墓碑拦截不复活
+  const oneId = db2.prepare('SELECT id FROM memory_item LIMIT 1').get().id;
+  forgetMemory(db2, oneId);
+  const imp3 = importBundle(db2, bundleDir, { dryRun: false });
+  assert.equal(imp3.skippedTombstone, 1);
+
+  console.log('  ✓ v0.6 collision-free migration, private impression isolation, edge normalization & full export/import passed');
+} finally {
+  try { db?.close(); } catch {}
+  try { db2?.close(); } catch {}
+  fs.rmSync(root, { recursive: true, force: true });
+}

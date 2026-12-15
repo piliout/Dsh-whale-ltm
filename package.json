@@ -1,0 +1,27 @@
+{
+  "name": "whale-ltm",
+  "version": "2.0.0",
+  "description": "dsh-onebot-qq 长期记忆子插件（LTM v2）：单 SQLite 真源 + 分级隐私与信托隔离 + 零模型确定性锚点 + 中文混合检索 + 自我模型 + whale-memory v0.6 无损迁移。",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-onebot-qq",
+    "subplugin",
+    "memory",
+    "ltm",
+    "deepseek-harness",
+    "onebot"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/piliout/Dsh-whale-ltm.git"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}
