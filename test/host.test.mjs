@@ -53,10 +53,28 @@ try {
   for (const name of tools.keys()) assert.ok(name.startsWith('whale_'));
   for (const def of commands.values()) assert.equal(def.permission, 'master');
 
-  // 2. whale_memory_append 不传 msgId 也能以 provisional 正常落库
+  // 2. whale_memory_append 兼容无证据写入、study 后台独立会话 target 以及 AGENTS.md impression(uid/aliases)
   const appRes = tools.get('whale_memory_append').execute({ category: 'preference', content: '主人喜欢黑咖啡' });
   assert.equal(appRes.ok, true);
   assert.equal(appRes.status, 'provisional');
+
+  bot.setTurn(null); // 模拟 study 插件 runIsolatedTask 无 QQ 会话
+  const studyRes = tools.get('whale_memory_append').execute({
+    category: 'topic', content: '今天学习了量子计算科普视频', target: 'private:10001',
+  });
+  assert.equal(studyRes.ok, true);
+  assert.equal(studyRes.chatKey, 'private:10001');
+
+  bot.setTurn({ chatKey: 'group:8888', isMaster: false, sender: { qq: '20002', isMaster: false } });
+  const impRes = tools.get('whale_memory_append').execute({
+    category: 'impression', uid: '30001', name: '阿杰', aliases: '杰哥', content: '打游戏很讲义气',
+  });
+  assert.equal(impRes.ok, true);
+  const allImp = tools.get('whale_memory_query').execute({ impressions: 'all' });
+  assert.ok(allImp.impressionCount >= 1);
+  assert.ok(allImp.impressions.some((x) => x.uid === '30001' && x.name === '阿杰'));
+
+  bot.setTurn({ chatKey: 'private:10001', isMaster: true, sender: { qq: '10001', isMaster: true } });
 
   // 3. passive-tap 显式记住 -> 确定性锚点落库
   bot.push('passive-tap', {
@@ -86,7 +104,12 @@ try {
   });
   assert.equal(tools.get('whale_search_history').execute({ q: '告诉你的秘密' }).count, 0);
 
-  assert.equal(tools.get('whale_diary_save').execute({ date: '2026-12-15', text: '主人的日记' }).ok, true);
+  const diaryDir = path.join(tmp, 'diaries');
+  bot.cfg.diaryDir = diaryDir;
+  const savedDiary = tools.get('whale_diary_save').execute({ date: '2026-12-15', text: '主人的日记' });
+  assert.equal(savedDiary.ok, true);
+  assert.ok(savedDiary.md && fs.existsSync(savedDiary.md));
+  assert.equal(tools.get('whale_memory_query').execute({ category: 'diary' }).diary.length, 1);
   bot.setTurn({ chatKey: 'private:20002', isMaster: false, sender: { qq: '20002', isMaster: false } });
   const memberDiary = tools.get('whale_diary_save').execute({ date: '2026-12-15', text: '篡改日记' });
   assert.equal(memberDiary.ok, false);

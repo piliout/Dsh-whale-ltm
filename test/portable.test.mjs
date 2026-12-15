@@ -16,24 +16,25 @@ let db = null;
 let db2 = null;
 
 try {
-  // 构造模拟 v0.6 旧目录（含多条消息、qq: 前缀边、source='private' 私密印象）
+  // 构造模拟 v0.6 旧目录（含普通消息、90天压缩仅剩 keywords 消息、qq: 前缀边、source='private' 印象与 scope='public' 教训）
   const v06Dir = path.join(root, 'v06');
   fs.mkdirSync(v06Dir, { recursive: true });
   const oldDb = new DatabaseSync(path.join(v06Dir, 'archive.db'));
   oldDb.exec(`
-    CREATE TABLE msg (id INTEGER PRIMARY KEY, key TEXT, t INTEGER, self INTEGER, sender TEXT, text TEXT, salience INTEGER, pinned INTEGER, mood_tier TEXT, uid TEXT);
-    INSERT INTO msg VALUES (1, 'group:123', 1700000000000, 0, '阿杰', '晚上吃火锅', 2, 1, NULL, '22222');
-    INSERT INTO msg VALUES (2, 'private:10001', 1700000005000, 0, '主人', '今天聊了心事', 3, 0, NULL, '10001');
+    CREATE TABLE msg (id INTEGER PRIMARY KEY, key TEXT, t INTEGER, self INTEGER, sender TEXT, text TEXT, keywords TEXT, compacted INTEGER, salience INTEGER, pinned INTEGER, mood_tier TEXT, uid TEXT);
+    INSERT INTO msg VALUES (1, 'group:123', 1700000000000, 0, '阿杰', '晚上吃火锅', NULL, 0, 2, 1, NULL, '22222');
+    INSERT INTO msg VALUES (2, 'private:10001', 1700000005000, 0, '主人', '今天聊了心事', NULL, 0, 3, 0, NULL, '10001');
+    INSERT INTO msg VALUES (3, 'group:123', 1690000000000, 0, '阿杰', '', '露营 烧烤', 1, 1, 0, NULL, '22222');
     CREATE TABLE mem_edge (src TEXT, dst TEXT, kind TEXT, weight REAL, updated_at INTEGER);
     INSERT INTO mem_edge VALUES ('qq:22222', 'qq:33333', 'co_occur', 3.0, 1700000000000);
   `);
   oldDb.close();
   fs.writeFileSync(path.join(v06Dir, 'whale-memory.json'), JSON.stringify({
     impressions: {
-      'qq:22222': { uid: '22222', name: '阿杰', traits: ['爱吃火锅'], source: 'group', coreFlag: true },
+      'qq:22222': { uid: '22222', name: '阿杰', traits: ['爱吃火锅，性格非常开朗直爽很讲义气'], source: 'group', coreFlag: true },
       'qq:33333': { uid: '33333', name: '小李', traits: ['最近失恋了'], source: 'private' },
     },
-    lessons: [{ text: '群里吵架不站队', scope: 'public' }],
+    lessons: [{ text: '群里吵架不站队', key: 'private:10001', scope: 'public' }],
     diary: { '2026-12-14': { key: 'private:10001', text: '今天很开心' } },
   }), 'utf8');
 
@@ -42,7 +43,7 @@ try {
   appendArchiveMsg(db, { chatKey: 'group:999', uid: '888', text: '新库预先存在的消息' });
 
   const rep = migrateFromV06(db, v06Dir, { ownerQq: '10001' });
-  assert.equal(rep.archiveMsgs, 2);
+  assert.equal(rep.archiveMsgs, 3);
   assert.equal(rep.edges, 1);
   assert.equal(rep.impressions, 2);
   assert.equal(rep.lessons, 1);
@@ -53,17 +54,19 @@ try {
   assert.equal(edge.src, 'person:22222');
   assert.equal(edge.dst, 'person:33333');
 
-  // 验证 source='private' 的旧印象不会在群聊泄漏，但主人私聊可见
-  const grpCtx = buildAccessContext({ chatKey: 'group:123', sender: { qq: '22222', isMaster: false } });
+  // 验证 source='private' 的旧印象不会在群聊泄漏；而 source='group' 的长印象与 scope='public' 的教训在任意群可见
+  const grpCtx = buildAccessContext({ chatKey: 'group:456', sender: { qq: '22222', isMaster: false } });
   const ownerCtx = buildAccessContext({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } });
   assert.equal(queryMemories(db, grpCtx, { q: '最近失恋' }).items.length, 0);
   assert.equal(queryMemories(db, ownerCtx, { q: '最近失恋' }).items.length, 1);
+  assert.equal(queryMemories(db, grpCtx, { q: '爱吃火锅' }).items[0].form, 'allow');
+  assert.equal(queryMemories(db, grpCtx, { q: '吵架不站队' }).items[0].form, 'allow');
 
   // 完整导出并导入到全新库（含原文、日记、边、记忆）
   const bundleDir = path.join(root, 'bundle');
   const manifest = exportBundle(db, bundleDir);
   assert.ok(manifest.canonical_sha256);
-  assert.equal(manifest.counts.archive_msg, 3);
+  assert.equal(manifest.counts.archive_msg, 4);
   assert.equal(manifest.counts.diary, 1);
 
   ({ db: db2 } = openMemoryDb(path.join(root, 'v2b')));
@@ -73,7 +76,7 @@ try {
 
   const imp1 = importBundle(db2, bundleDir, { dryRun: false });
   assert.equal(imp1.added, 3);
-  assert.equal(imp1.archiveMsgs, 3);
+  assert.equal(imp1.archiveMsgs, 4);
   assert.equal(imp1.diaries, 1);
 
   // 幂等二次导入
