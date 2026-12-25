@@ -1,6 +1,6 @@
 {
   "name": "whale-ltm",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "dsh-onebot-qq 长期记忆子插件（LTM v2）：单 SQLite 真源 + 分级隐私与信托隔离 + 零模型确定性锚点 + 中文混合检索 + 自我模型 + whale-memory v0.6 无损迁移。",
   "license": "MIT",
   "type": "module",

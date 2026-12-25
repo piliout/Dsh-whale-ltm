@@ -133,7 +133,9 @@ dsh-onebot-qq/
 | `/memory-migrate [旧目录]` | 从 `whale-memory` v0.6 只读无损迁移数据 |
 | `/memory-export [--redacted]` | 导出完整逻辑包（或 `--redacted` 仅 L0 脱敏包） |
 | `/memory-import <目录> [--apply]` | 导入逻辑包（不加 `--apply` 默认 `dry-run` 预演差异，幂等且尊重墓碑） |
-| `/memory-diary [YYYY-MM-DD] [--force]` | 手动触发或覆盖生成当天私聊日记并更新自我叙事 |
+| `/memory-diary [YYYY-MM-DD] [--force]` | 手动触发或覆盖生成当天私聊日记、顺带提炼核心记忆并更新自我叙事 |
+| `/memory-weekly [YYYY-MM-DD] [--force]` | 手动触发周复盘与跨天蒸馏（默认每周日自动日记后运行） |
+| `/memory-archive [days] [--apply]` | 群聊冷归档（默认 `dry-run` 预演，移出超期群聊原话至 `cold-archive/`） |
 | `/memory-graph` | 生成并返回记忆网络 HTML 路径 |
 
 ---
@@ -165,6 +167,16 @@ dsh-onebot-qq/
 ---
 
 ## 最近更新
+
+### v2.1.0
+
+- **约定库按需加载与自动过期**：主人私聊不再每轮强塞全部 `commitment` 原文；平时只挂 1 行短指针，命中关键词/日期或今明到期才自动展开原文；每日维护自动将超期约定标为 `expired`。长期誓言/关系锚点明确归入 `relationship`，不再挤占待办池。
+- **记忆闭环与防复读**：`recall` 去掉 `useNorm` 正向加权（防高频老记忆霸榜）；`【近期念头】` 与普通召回 `use_count` 解耦，改按 `audit_log` 近 24 小时是否主动推送防重。
+- **每晚私聊精炼 + 周日周复盘 + 现实背景感知**：新增 `lib/life-context.js`（公农历节气、熬夜/久别检测、天气缓存）；`auto_distill` 新增支持 `thought`（单晚最多 1 条）与 `relationship`；新增 `/memory-weekly` 与 `/memory-archive`。
+- **主动由头接口（`bot.shared.whaleLtm`）**：提供 `pickProactiveHook` / `markProactiveHookUsed` / `recordCommitment`，按「新鲜念头 → 到期约定 → 短期约定回访 → 作息关怀 → 天气变化 → `mood.wishes` 兜底」挑选，仅实际发送后记账防空转消耗。
+- **精简清理**：合并重复的 `hasProactiveHook*` 辅助函数，移除未使用导出 `hasSqlite()`。
+
+### v2.0.x
 
 - **检索与召回修复**：修复非空查询词法零命中时的图谱兜底误召回；`whale_memory_query` 支持 `category="diary"` 的 `q`/`from`/`to` 检索，传 `q` 时自动附带权限内 `diaryHits` 与 `historyHits`（全文 2-gram `LIKE` 覆盖超过 500 字的长消息），并支持实体别名打分与 `origin_key` SQL 前置下推。
 - **每晚自动日记与自我叙事日更**：新增 `diaryAuto`/`diaryTime`/`diaryTz`/`diaryProvider`/`diaryModel` 配置与 `/memory-diary [YYYY-MM-DD] [--force]` 命令，生成日记后自动刷新 `self_model(evolving)` 与双版本 `self_narrative`。
@@ -202,7 +214,8 @@ whale-ltm/
 │   ├── funnel.js       # F1 噪声过滤与零模型确定性锚点识别
 │   ├── recall.js       # 混合召回、RRF 融合、批量汇总审计与不可信数据块组装
 │   ├── portable.js     # whale-memory v0.6 只读迁移器 + 完整逻辑包导出与幂等导入
-│   ├── diary.js        # 严格日历日期校验、Markdown 镜像、日记检索与自动日记纯逻辑层
+│   ├── diary.js        # 严格日历日期校验、Markdown 镜像、日记检索、私聊提炼与周复盘纯逻辑层
+│   ├── life-context.js # 公农历节气、熬夜/久别信号检测与天气缓存跟踪
 │   └── graph.js        # 离线记忆网络 HTML 生成器
 └── test/
     ├── run.mjs

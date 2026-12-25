@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import plugin from '../index.js';
+import { parseDistillItems } from '../lib/diary.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ltm-host-'));
 
@@ -18,6 +19,7 @@ function makeBot(dir) {
   const bot = {
     cfg: { enabled: true, dir, injectMode: 'full', budgetChars: 6000, recallLimit: 12 },
     core: { dataDir: dir, adminQq: '10001' },
+    shared: Object.create(null),
     log: { info() {}, warn() {}, error() {}, debug() {} },
     on(stage, fn) {
       if (!stages.has(stage)) stages.set(stage, []);
@@ -124,8 +126,7 @@ try {
 
   const evWake = { chatKey: 'private:10001', text: '你还记得我的生日吗', sender: { qq: '10001', isMaster: true }, wake: { kind: 'direct' }, hint: [] };
   bot.push('before-turn', evWake);
-  assert.equal(evWake.hint.length, 1);
-  assert.ok(evWake.hint[0].includes('三月二日') && evWake.hint[0].includes('系统给你的记忆'));
+  assert.ok(evWake.hint.some((h) => h.includes('三月二日') && h.includes('系统给你的记忆')));
 
   // 7. 群聊即使主人问也不泄密；群友调用 remove/correct 删改主人锚点一律被拒
   bot.setTurn({ chatKey: 'group:8888', isMaster: true, sender: { qq: '10001', isMaster: true } });
@@ -229,6 +230,236 @@ try {
   bot.setTurn({ chatKey: 'private:10001', isMaster: true, sender: { qq: '10001', isMaster: true } });
   const zhouImp = tools.get('whale_memory_query').execute({ q: '平时很安静' });
   assert.ok(zhouImp.items.some((x) => x.text.includes('平时很安静')));
+
+  // 12. 主人私聊 before-turn（pointer/full）不自动注入群友印象，但保留全局公开教训与工具跨群查询
+  tools.get('whale_memory_append').execute({
+    category: 'lesson', scope: 'public', content: '私聊分条回复别堆一大段',
+  });
+  for (const mode of ['pointer', 'full']) {
+    bot.cfg.injectMode = mode;
+    for (const text of ['今晚一起打游戏吗', '在吗']) {
+      const evPriv = { chatKey: 'private:10001', text, sender: { qq: '10001', isMaster: true }, wake: { kind: 'direct' }, hint: [] };
+      bot.push('before-turn', evPriv);
+      assert.ok(!evPriv.hint.some((h) => h.includes('打游戏很讲义气')), `${mode} 模式下不应自动注入群印象`);
+    }
+    const evLesson = { chatKey: 'private:10001', text: '私聊怎么回复', sender: { qq: '10001', isMaster: true }, wake: { kind: 'direct' }, hint: [] };
+    bot.push('before-turn', evLesson);
+    assert.ok(evLesson.hint.some((h) => h.includes('私聊分条回复别堆一大段')), `${mode} 模式下应保留全局公开教训`);
+  }
+  bot.cfg.injectMode = 'full';
+  const crossTool = tools.get('whale_memory_query').execute({ q: '打游戏' });
+  assert.ok(crossTool.items.some((x) => x.text.includes('打游戏很讲义气')));
+
+  // 13. 23:55 自动日记顺带提炼私聊记忆（仅私聊域、去重合并、群聊不可见、开关关闭不触发）
+  const parsedDistill = parseDistillItems('```json\n[\n'
+    + '{"kind":"preference","content":"主人晚上喝美式不加糖","quote":"喝美式不加糖"},\n'
+    + '{"kind":"preference","content":"主人晚上喝美式不加糖","quote":"重复"},\n'
+    + '{"kind":"impression","content":"应被过滤掉的群友印象类型"},\n'
+    + '{"kind":"fact","content":"太短"},\n'
+    + '{"kind":"commitment","content":"周末一起去买热乎乎的烤红薯","dueDate":"2026-12-20","quote":"周末去买烤红薯"}\n'
+    + ']\n```', { maxItems: 4 });
+  assert.equal(parsedDistill.length, 2);
+  assert.equal(parseDistillItems('这不是 JSON').length, 0);
+
+  bot.push('passive-tap', {
+    chatKey: 'private:10001',
+    time: Date.now() + 20,
+    text: '我晚上喝美式不加糖，周末去买烤红薯吧',
+    sender: { qq: '10001', isMaster: true },
+  });
+  let distillCalls = 0;
+  bot.dsh = {
+    runIsolatedTask: async (opts) => {
+      if (opts.name === '私聊记忆提炼') {
+        distillCalls += 1;
+        return {
+          text: JSON.stringify([
+            { kind: 'preference', content: '主人喝美式习惯不加糖', quote: '喝美式不加糖' },
+            { kind: 'commitment', content: '周末一起去买烤红薯', dueDate: '2026-12-20', quote: '周末去买烤红薯' },
+            { kind: 'lesson', content: '私聊提醒睡觉时别用说教语气', quote: '' },
+          ]),
+        };
+      }
+      return {
+        text: '今天和主人约好了周末去买烤红薯，晚上继续聊得特别开心，心里暖暖的，记下来放进今天的日记里。',
+      };
+    },
+  };
+  await commands.get('memory-diary').handler({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } }, ['--force']);
+  assert.equal(distillCalls, 1);
+  assert.ok(delivered[delivered.length - 1].text.includes('顺带提炼私聊记忆 3 条'));
+
+  bot.setTurn({ chatKey: 'private:10001', isMaster: true, sender: { qq: '10001', isMaster: true } });
+  const privPref = tools.get('whale_memory_query').execute({ q: '美式不加糖' });
+  assert.ok(privPref.items.some((x) => x.text.includes('不加糖') && x.status === 'active'));
+  const privCommit = tools.get('whale_memory_query').execute({ q: '烤红薯' });
+  assert.ok(privCommit.items.some((x) => x.text.includes('烤红薯') && x.status === 'active'));
+
+  // 重复执行 --force 走 dedupe_merge 合并而非重复新建
+  await commands.get('memory-diary').handler({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } }, ['--force']);
+  assert.ok(delivered[delivered.length - 1].text.includes('合并 3 条'));
+
+  // 群聊不可见任何顺带提炼出的私聊记忆/教训
+  bot.setTurn({ chatKey: 'group:8888', isMaster: false, sender: { qq: '20002', isMaster: false } });
+  assert.equal(tools.get('whale_memory_query').execute({ q: '美式不加糖' }).items.length, 0);
+  assert.equal(tools.get('whale_memory_query').execute({ q: '别用说教语气' }).items.length, 0);
+
+  // 关闭 diaryDistill 后不再调用提炼任务
+  bot.cfg.diaryDistill = false;
+  await commands.get('memory-diary').handler({ chatKey: 'private:10001', sender: { qq: '10001', isMaster: true } }, ['--force']);
+  assert.equal(distillCalls, 2);
+
+  // 主动由头挑选：私聊 thought 优先、主动 before-turn 不提前计次、发出后才记账防重、群聊仅放行 public thought
+  bot.setTurn({ chatKey: 'private:10001', isMaster: true, sender: { qq: '10001', isMaster: true } });
+  const privThought = tools.get('whale_memory_append').execute({
+    category: 'thought', content: '私密念头测试_仅主人可见', scope: 'private',
+  });
+  const pubThought = tools.get('whale_memory_append').execute({
+    category: 'thought', content: '公开B站分享测试_群里也能聊', scope: 'public',
+  });
+  assert.equal(privThought.ok, true);
+  assert.equal(pubThought.ok, true);
+  const { pickProactiveHook, markProactiveHookUsed } = bot.shared.whaleLtm;
+  assert.equal(typeof pickProactiveHook, 'function');
+  assert.equal(typeof markProactiveHookUsed, 'function');
+
+  // 群聊只能拿到 public thought，绝不能拿到私密 thought
+  const gHook = pickProactiveHook('group:8888');
+  assert.ok(gHook && gHook.text.includes('公开B站分享测试'));
+  assert.equal(gHook.thoughtId, pubThought.id);
+  assert.equal(markProactiveHookUsed('group:8888', gHook), true);
+  assert.equal(pickProactiveHook('group:8888'), null, '同群已发过不重复挑同一念头');
+
+  // 私聊仍可拿到尚未提过的私密 thought（群聊去重不互挡）
+  const pHook = pickProactiveHook('private:10001');
+  assert.ok(pHook && pHook.thoughtId === privThought.id);
+  const pEv = {
+    chatKey: 'private:10001',
+    isGroup: false,
+    wake: { kind: 'proactive', reason: 'silence' },
+    sender: { qq: '10001', isMaster: true },
+    text: '',
+    hint: [],
+    _scratch: { proactiveContext: { hook: pHook } },
+  };
+  bot.push('before-turn', pEv);
+  const thoughtHints = pEv.hint.filter((h) => h.includes('【近期念头'));
+  assert.equal(thoughtHints.some((h) => h.includes('私密念头测试_仅主人可见')), false, '不重复塞进近期念头');
+  const lifeHints = pEv.hint.filter((h) => h.includes('【现实背景'));
+  assert.equal(lifeHints.some((h) => h.includes('私密念头测试_仅主人可见')), false, '不重复塞进现实背景');
+  // 未调用 markProactiveHookUsed 前，下次仍能挑到同一条
+  assert.equal(pickProactiveHook('private:10001')?.key, pHook.key);
+  assert.equal(markProactiveHookUsed('private:10001', pHook), true);
+  assert.notEqual(pickProactiveHook('private:10001')?.key, pHook.key, '发出记账后不再重复挑');
+
+  // recordCommitment 仅允许主人私聊；且长期无期限承诺不会误触 followup，短期约定满 3 天会进入回访
+  const { recordCommitment } = bot.shared.whaleLtm;
+  assert.equal(typeof recordCommitment, 'function');
+  assert.equal(recordCommitment({ target: 'group:8888', content: '群聊不应写入跟进约定' }).ok, false);
+  const rc = recordCommitment({ target: 'private:10001', content: '测试_跟进PLC学习进度', dueDate: '2026-12-20', validDays: 7 });
+  assert.equal(rc.ok, true);
+
+  // 高 use_count 的未推送公开念头在群聊 pointer 模式下仍应进入 【近期念头】（与普通召回 use_count 解耦）
+  const freshHighUse = tools.get('whale_memory_append').execute({
+    category: 'thought', content: '高使用计数仍可见测试_念头', scope: 'public',
+  });
+  assert.equal(freshHighUse.ok, true);
+  const dbCheck = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'memory.db'));
+  dbCheck.prepare('UPDATE memory_item SET use_count = 99 WHERE id = ?').run(freshHighUse.id);
+  dbCheck.close();
+  const prevMode = bot.cfg.injectMode;
+  bot.cfg.injectMode = 'pointer';
+  const hiEv = {
+    chatKey: 'group:8888',
+    isGroup: true,
+    wake: { kind: 'reply' },
+    sender: { qq: '20002', isMaster: false },
+    text: '随便聊聊',
+    hint: [],
+    _scratch: {},
+  };
+  bot.push('before-turn', hiEv);
+  assert.ok(hiEv.hint.some((h) => h.includes('【近期念头') && h.includes('高使用计数仍可见测试_念头')), '高 use_count 且近 24h 未主动推过仍应可见');
+
+  // 主动推过后再跑 before-turn，近 24h 内不再塞进 【近期念头】
+  const hiHook = { key: `thought:${freshHighUse.id}:group:8888`, kind: 'thought', label: '新鲜念头', thoughtId: freshHighUse.id };
+  assert.equal(markProactiveHookUsed('group:8888', hiHook), true);
+  const hiEvAfter = {
+    chatKey: 'group:8888',
+    isGroup: true,
+    wake: { kind: 'reply' },
+    sender: { qq: '20002', isMaster: false },
+    text: '随便聊聊',
+    hint: [],
+    _scratch: {},
+  };
+  bot.push('before-turn', hiEvAfter);
+  bot.cfg.injectMode = prevMode;
+  assert.equal(hiEvAfter.hint.some((h) => h.includes('【近期念头') && h.includes('高使用计数仍可见测试_念头')), false, '主动推过 24h 内不应再重复塞进近期念头');
+
+  // mood.wishes 低优先级兜底（无其他新鲜由头时轻提，每天最多 1 次）
+  const dbAge = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'memory.db'));
+  dbAge.prepare("UPDATE memory_item SET updated_at = ?, created_at = ? WHERE kind = 'thought'").run(Date.now() - 5 * 86_400_000, Date.now() - 5 * 86_400_000);
+  dbAge.prepare("UPDATE memory_item SET meta = '{}' WHERE kind = 'commitment' OR kind = 'lesson'").run();
+  dbAge.close();
+  bot.shared.moodSnapshot = () => ({ wishes: ['想听你说今天怎么样'] });
+  const wHook = pickProactiveHook('private:10001');
+  assert.ok(wHook && wHook.kind === 'wish' && wHook.text.includes('想听你说今天怎么样'));
+  assert.equal(markProactiveHookUsed('private:10001', wHook), true);
+  const wHook2 = pickProactiveHook('private:10001');
+  assert.equal(wHook2?.kind === 'wish', false, 'wish 兜底每天最多 1 次');
+
+  // 短期无 dueDate 约定满 3 天进入 Tier 2.5 回访；无期限长期约定不误触
+  const dbFol = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'memory.db'));
+  const fourDaysAgo = Date.now() - 4 * 86_400_000;
+  dbFol.prepare("UPDATE memory_item SET valid_to = NULL, created_at = ?, updated_at = ? WHERE kind = 'commitment'").run(fourDaysAgo, fourDaysAgo);
+  dbFol.prepare("UPDATE memory_item SET valid_to = ? WHERE id = ?").run(Date.now() + 5 * 86_400_000, rc.id);
+  dbFol.close();
+  const fHook = pickProactiveHook('private:10001');
+  assert.ok(fHook && fHook.kind === 'followup' && fHook.text.includes('PLC学习进度'));
+  assert.equal(markProactiveHookUsed('private:10001', fHook), true);
+  assert.notEqual(pickProactiveHook('private:10001')?.key, fHook.key, '7 天内不重复回访同一约定');
+
+  // 约定库按需展开：无关闲聊只挂 1 行短指针，命中关键词才展开原文
+  const cmtRes = tools.get('whale_memory_append').execute({
+    category: 'commitment', content: '下次去秀华面馆吃一碗脆皮肚面', scope: 'private',
+  });
+  assert.equal(cmtRes.ok, true);
+  const idleEv = {
+    chatKey: 'private:10001',
+    isGroup: false,
+    wake: { kind: 'reply' },
+    sender: { qq: '10001', isMaster: true },
+    text: '晚安睡了',
+    hint: [],
+    _scratch: {},
+  };
+  bot.push('before-turn', idleEv);
+  assert.ok(idleEv.hint.some((h) => h.startsWith('[约定库：当前 ') && h.includes('未结')), '无关闲聊应只挂 1 行约定指针');
+  assert.equal(idleEv.hint.some((h) => h.includes('【命中约定')), false, '无关闲聊不应展开约定原文');
+
+  const hitEv = {
+    chatKey: 'private:10001',
+    isGroup: false,
+    wake: { kind: 'reply' },
+    sender: { qq: '10001', isMaster: true },
+    text: '我今天刚路过秀华面馆',
+    hint: [],
+    _scratch: {},
+  };
+  bot.push('before-turn', hitEv);
+  assert.ok(hitEv.hint.some((h) => h.includes('【命中约定') && h.includes('秀华面馆')), '命中关键词应自动展开对应约定');
+
+  // parseDistillItems 允许 thought（最多 1 条）与 relationship
+  const parsedThoughtDistill = parseDistillItems(JSON.stringify([
+    { kind: 'thought', content: '明天想问问主人今天实验顺不顺利', quote: '' },
+    { kind: 'thought', content: '第二条多余念头应当被截断丢弃', quote: '' },
+    { kind: 'relationship', content: '两人约定每年冬天都在彼此身边', quote: '' },
+    { kind: 'fact', content: '主人今天晚上喝了热奶茶', quote: '' },
+  ]));
+  assert.equal(parsedThoughtDistill.filter((x) => x.kind === 'thought').length, 1);
+  assert.equal(parsedThoughtDistill.filter((x) => x.kind === 'relationship').length, 1);
+  assert.equal(parsedThoughtDistill.filter((x) => x.kind === 'fact').length, 1);
 
   console.log('  ✓ dsh-onebot-qq v1 host contract, permission guards & media archive checks passed');
 } finally {
