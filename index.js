@@ -834,14 +834,38 @@ export default {
         : Boolean(db.prepare(`SELECT 1 FROM audit_log WHERE action = 'proactive_hook' AND target_id ${op} ? LIMIT 1`).get(val));
     };
 
+    const STUDY_THOUGHT_RE = /^刚在B站刷到/;
+    const STUDY_COOLDOWN_MS = 45 * 60_000;
+    const isStudyThought = (row) => {
+      try {
+        if (JSON.parse(row?.meta || '{}')?.source === 'study') return true;
+      } catch { /* ignore */ }
+      return STUDY_THOUGHT_RE.test(String(row?.content || '').trim());
+    };
+    const hasHookTypeSince = (chatKey, targetType, sinceMs) => Boolean(
+      db.prepare("SELECT 1 FROM audit_log WHERE action = 'proactive_hook' AND context = ? AND target_type = ? AND ts >= ? LIMIT 1")
+        .get(String(chatKey), String(targetType), Number(sinceMs)),
+    );
+    const pickWeighted = (pool, rand = Math.random) => {
+      if (!pool.length) return null;
+      if (pool.length === 1) return pool[0].hook;
+      const total = pool.reduce((s, x) => s + x.weight, 0);
+      let r = rand() * total;
+      for (const entry of pool) {
+        r -= entry.weight;
+        if (r <= 0) return entry.hook;
+      }
+      return pool[pool.length - 1].hook;
+    };
+
     const WEATHER_HOOK_RE = /降温|升温|雨|雪|雷/;
     const clipHook = (s, max = 90) => {
       const t = String(s || '').replace(/\s+/g, ' ').trim();
       return t.length <= max ? t : `${t.slice(0, max)}…`;
     };
 
-    /** 挑选 1 条最强且尚未主动提过的新鲜由头（私聊全量；群聊仅公开 thought）；无由头返回 null（不拦兜底）。 */
-    function pickProactiveHook(chatKey, now = Date.now()) {
+    /** 挑选 1 条尚未主动提过的新鲜由头（到期约定优先；其余同池加权轮换；B站视频念头冷却 45 分钟且每会话每天最多 1 次）。 */
+    function pickProactiveHook(chatKey, now = Date.now(), opts = {}) {
       try {
         const admin = adminQqOf();
         const key = String(chatKey || '');
@@ -860,23 +884,39 @@ export default {
         const tz = tzOf();
         const today = formatDay(now, tz);
         const tomorrow = addDays(today, 1);
+        const dayStartMs = dayRange(today, tz)[0] || (now - 24 * 3600_000);
+        const studyUsedToday = hasHookTypeSince(key, 'thought_study', dayStartMs);
 
-        // 1) 新鲜念头（48h 内，含 study 刚刷完的 B 站分享；群聊只放行公开 L0，且按会话单独去重）
+        // 候选念头：区分日常/私聊 thought 与 B站 study 视频念头（视频需满 45 分钟冷静期且每会话每天最多 1 次）
         const thoughts = db.prepare(
-          `SELECT * FROM memory_item WHERE ${where} AND kind = 'thought' AND updated_at >= ? ORDER BY CASE WHEN COALESCE(use_count, 0) = 0 THEN 0 ELSE 1 END, updated_at DESC LIMIT 8`,
+          `SELECT * FROM memory_item WHERE ${where} AND kind = 'thought' AND updated_at >= ? ORDER BY CASE WHEN COALESCE(use_count, 0) = 0 THEN 0 ELSE 1 END, updated_at DESC LIMIT 10`,
         ).all(...params, now - 48 * 3600_000);
+        let dailyThoughtHook = null;
+        let studyThoughtHook = null;
         for (const r of thoughts) {
           if (isGroup && Number(r.confidentiality) !== 0) continue;
           const hk = isGroup ? `thought:${r.id}:${key}` : `thought:${r.id}`;
           if (hasProactiveHook(hk)) continue;
+          const fromStudy = isStudyThought(r);
+          if (fromStudy) {
+            if (studyThoughtHook || studyUsedToday) continue;
+            if (now - Number(r.created_at || r.updated_at || 0) < STUDY_COOLDOWN_MS) continue;
+          } else if (dailyThoughtHook) {
+            continue;
+          }
           const v = decide(ctx, r, { now });
           if (v.effect === 'allow' && v.text) {
-            return { key: hk, kind: 'thought', label: '新鲜念头', text: clipHook(v.text), thoughtId: r.id };
+            const hook = fromStudy
+              ? { key: hk, kind: 'thought_study', label: '新鲜见闻', text: clipHook(v.text), thoughtId: r.id }
+              : { key: hk, kind: 'thought', label: '新鲜念头', text: clipHook(v.text), thoughtId: r.id };
+            if (fromStudy) studyThoughtHook = hook;
+            else dailyThoughtHook = hook;
           }
+          if (dailyThoughtHook && (studyThoughtHook || studyUsedToday)) break;
         }
-        if (isGroup) return null;
+        if (isGroup) return dailyThoughtHook || studyThoughtHook || null;
 
-        // 2) 今天/明天到期的约定（仅主人私聊，同条每天最多提 1 次）
+        // 今天/明天到期的约定优先直出（真有时效期限，不参与随机稀释）
         const dues = db.prepare(
           `SELECT * FROM memory_item WHERE ${where} AND (kind = 'commitment' OR (kind = 'lesson' AND meta LIKE '%dueDate%')) ORDER BY updated_at DESC LIMIT 20`,
         ).all(...params);
@@ -897,7 +937,16 @@ export default {
           }
         }
 
-        // 2.5) 短期跟进约定回访（仅主人私聊；无 dueDate 但有限期 valid_to 或 remind.followUp，满 3 天且近 7 天未回访）
+        // 心情低气压时（委屈/闷/生气/害怕/低落）不硬推 B站视频或天气，优先留给心情小愿望或低姿态闲聊
+        const wishSnap = bot.shared?.moodSnapshot?.();
+        const lowMood = new Set(['wronged', 'sullen', 'angry', 'afraid', 'avoidant']).has(String(wishSnap?.tier || ''));
+
+        // 其余由头同池加权轮换，避免 B站视频分享霸占所有主动开场
+        const pool = [];
+        if (dailyThoughtHook) pool.push({ weight: 3, hook: dailyThoughtHook });
+        if (studyThoughtHook && !lowMood) pool.push({ weight: 1, hook: studyThoughtHook });
+
+        // 短期跟进约定回访（无 dueDate 但有限期 valid_to 或 remind.followUp，满 3 天且近 7 天未回访）
         const followCutoff = now - 3 * 86_400_000;
         const followCandidates = db.prepare(
           `SELECT * FROM memory_item WHERE ${where} AND kind = 'commitment' AND status = 'active' AND origin_key = ? AND created_at <= ? ORDER BY COALESCE(use_count, 0) ASC, updated_at ASC LIMIT 20`,
@@ -911,11 +960,12 @@ export default {
           if (hasProactiveHook(`followup:${r.id}:`, { since: now - 7 * 86_400_000, prefix: true })) continue;
           const v = decide(ctx, r, { now });
           if (v.effect === 'allow' && v.text) {
-            return { key: `followup:${r.id}:${today}`, kind: 'followup', label: '约定回访', text: clipHook(v.text) };
+            pool.push({ weight: 3, hook: { key: `followup:${r.id}:${today}`, kind: 'followup', label: '约定回访', text: clipHook(v.text) } });
+            break;
           }
         }
 
-        // 3) 作息/久别关怀（昨晚熬夜或距上次私聊 >= 18h，每天各 1 次）
+        // 作息/久别关怀（昨晚熬夜或距上次私聊 >= 18h，每天各 1 次）
         const { signals } = detectRoutineSignals(db, { chatKey: key, now, timeZone: tz });
         for (const sig of signals) {
           const tag = (sig.includes('昨晚凌晨') || sig.includes('凌晨1点后未睡'))
@@ -924,30 +974,30 @@ export default {
           if (!tag) continue;
           const hk = `routine:${tag}:${today}`;
           if (hasProactiveHook(hk)) continue;
-          return { key: hk, kind: 'routine', label: '近况关心', text: clipHook(sig) };
+          pool.push({ weight: 3, hook: { key: hk, kind: 'routine', label: '近况关心', text: clipHook(sig) } });
+          break;
         }
 
-        // 4) 天气变化（仅读现有缓存，零额外联网请求；每天 1 次）
+        // 天气变化（仅读现有缓存，零额外联网请求；每天 1 次；低气压时不硬推）
         const wx = weatherTracker.getCached(cfgOf().weatherCity);
-        if (wx && WEATHER_HOOK_RE.test(wx)) {
+        if (!lowMood && wx && WEATHER_HOOK_RE.test(wx)) {
           const hk = `weather:${today}`;
           if (!hasProactiveHook(hk)) {
-            return { key: hk, kind: 'weather', label: '天气变化', text: clipHook(wx) };
+            pool.push({ weight: 2, hook: { key: hk, kind: 'weather', label: '天气变化', text: clipHook(wx) } });
           }
         }
 
-        // 5) 心情小愿望兜底（仅主人私聊，以上 1–4 均无由头时轻提一句，每天最多 1 次）
-        const wishSnap = bot.shared?.moodSnapshot?.();
+        // 心情小愿望（仅主人私聊，每天最多 1 次）
         const wishes = Array.isArray(wishSnap?.wishes)
           ? wishSnap.wishes.map((x) => String(x || '').trim()).filter(Boolean)
           : [];
         if (wishes.length > 0) {
           const hk = `wish:${today}`;
           if (!hasProactiveHook(hk)) {
-            return { key: hk, kind: 'wish', label: '心里惦记', text: clipHook(wishes[0]) };
+            pool.push({ weight: 2, hook: { key: hk, kind: 'wish', label: '心里惦记', text: clipHook(wishes[0]) } });
           }
         }
-        return null;
+        return pickWeighted(pool, typeof opts.rand === 'function' ? opts.rand : Math.random);
       } catch (err) {
         bot.log?.warn?.('[whale-ltm] pickProactiveHook 异常:', err?.message || err);
         return null;

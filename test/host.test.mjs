@@ -461,6 +461,24 @@ try {
   assert.equal(parsedThoughtDistill.filter((x) => x.kind === 'relationship').length, 1);
   assert.equal(parsedThoughtDistill.filter((x) => x.kind === 'fact').length, 1);
 
+  // B站 study 视频念头：45 分钟冷静期 + 每会话每天最多主动推 1 次
+  const study1 = tools.get('whale_memory_append').execute({
+    category: 'thought', content: '刚在B站刷到测试视频一_冷静期验证', scope: 'public',
+  });
+  const study2 = tools.get('whale_memory_append').execute({
+    category: 'thought', content: '刚在B站刷到测试视频二_日限额验证', scope: 'public',
+  });
+  assert.equal(study1.ok && study2.ok, true);
+  assert.equal(pickProactiveHook('private:10001'), null, '刚刷完 45 分钟冷静期内不应立即主动推送');
+  const dbStudy = new (await import('node:sqlite')).DatabaseSync(path.join(tmp, 'memory.db'));
+  const oneHourAgo = Date.now() - 60 * 60_000;
+  dbStudy.prepare('UPDATE memory_item SET created_at = ?, updated_at = ? WHERE id IN (?, ?)').run(oneHourAgo, oneHourAgo, study1.id, study2.id);
+  dbStudy.close();
+  const sHook = pickProactiveHook('private:10001');
+  assert.ok(sHook && sHook.kind === 'thought_study', '过冷静期后应作为 thought_study 候选');
+  assert.equal(markProactiveHookUsed('private:10001', sHook), true);
+  assert.equal(pickProactiveHook('private:10001'), null, '同一天已推 1 次 B站视频后不应再推第 2 条');
+
   console.log('  ✓ dsh-onebot-qq v1 host contract, permission guards & media archive checks passed');
 } finally {
   try { botRef?.dispose(); } catch {}
